@@ -39,14 +39,22 @@ jobs:
         with:
           fetch-depth: 0 # Fetch all history for all branches and tags
 
-      - name: Build and lint project
+      - name: Setup Lean and Mathlib cache
         uses: leanprover/lean-action@434f25c2f80ded67bba02502ad3a86f25db50709 # 2025-07-02
         with:
-          build: true
-          # any warning (unused hypothesis, sorry, style linter) fails the build
-          build-args: "--wfail"
-          lint: true
-          mk_all-check: true
+          # Lean Action CI already runs build --wfail, lint and mk_all-check on every push.
+          build: false
+          lint: false
+          mk_all-check: false
+          test: false
+
+      - name: Cache ControlLib build for blueprint-only updates
+        uses: actions/cache@v4
+        with:
+          path: .lake/build
+          key: blueprint-lake-build-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json', 'ControlLib.lean', 'ControlLib/**/*.lean') }}
+          restore-keys: |
+            blueprint-lake-build-${{ runner.os }}-
 
       - name: Check blueprint label integrity
         run: python3 scripts/check_blueprint_labels.py
@@ -62,6 +70,11 @@ jobs:
           deploy: false
           homepage: home_page
           ruby-version: "3.1"
+
+      - name: Pre-render dependency graph and split statements
+        run: |
+          command -v dot >/dev/null || (sudo apt-get update && sudo apt-get install -y graphviz)
+          python3 scripts/prerender_dep_graph.py --require-dot home_page/_site/blueprint
 
       # Copied after Jekyll so that Jekyll does not process the thousands of doc pages.
       - name: Add API documentation from the latest successful docs run
