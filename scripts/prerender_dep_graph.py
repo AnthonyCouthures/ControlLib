@@ -450,7 +450,7 @@ class GraphModel:
             )
             lines.append(
                 f'  "{esc_dot(u["id"])}" [label="{esc_dot(u["fullTitle"])}\\n'
-                f'({u["nodeCount"]} nodes{progress} \u2014 click to open)"];'
+                f'({u["nodeCount"]} nodes{progress})"];'
             )
 
         if ext_used:

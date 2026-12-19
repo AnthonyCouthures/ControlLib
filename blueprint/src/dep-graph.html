@@ -512,7 +512,7 @@
     ];
     for (const u of units) {
       const progress = u.unprovedCount > 0 ? " \u00b7 " + (u.nodeCount - u.unprovedCount) + "/" + u.nodeCount + " proved" : "";
-      lines.push('  "' + escDot(u.id) + '" [label="' + escDot(u.fullTitle) + "\\n(" + u.nodeCount + " nodes" + progress + ' \u2014 click to open)"];');
+      lines.push('  "' + escDot(u.id) + '" [label="' + escDot(u.fullTitle) + "\\n(" + u.nodeCount + " nodes" + progress + ')"];');
     }
     if (extUsed.size) {
       const ids = [...extUsed.keys()].sort((a, b) => GROUP_ORDER.get(a) - GROUP_ORDER.get(b));
@@ -1089,8 +1089,8 @@
   if (!hasChapters) {
     ["chapter-wrap", "section-wrap", "cluster-wrap", "external-wrap"].forEach(id => { $id(id).style.display = "none"; });
   } else {
-    chapterSelect.add(new Option("All chapters \u2014 Overview (" + CLEAN_CHAPTERS.length + " chapters)", "OVERVIEW"));
-    chapterSelect.add(new Option("All chapters \u2014 Full graph (" + ALL_IDS.length + " nodes)", "ALL"));
+    chapterSelect.add(new Option("Overview (" + CLEAN_CHAPTERS.length + " chapters)", "OVERVIEW"));
+    chapterSelect.add(new Option("Full graph (" + ALL_IDS.length + " nodes)", "ALL"));
     CLEAN_CHAPTERS.forEach(ch => chapterSelect.add(new Option(ch.fullTitle + " (" + ch.nodeCount + ")", ch.id)));
     chapterSelect.value = CONFIG.defaultView;
   }
