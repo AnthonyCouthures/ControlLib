@@ -25,10 +25,12 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 CONFIG = {
     "labelWrapChars": 26,
@@ -652,8 +654,97 @@ class GraphModel:
         stats = f"{len(primary)} nodes{ext_txt} \u00b7 {len(active_edges)} edges"
         return "\n".join(lines), stats
 
-    def canonical_views(self) -> list[tuple[str, str, str, str]]:
-        """Return [(view_key, filename, dot_source, stats_text), ...] for all default views."""
+    def build_internal_section_dot(self, sec_id: str) -> str:
+        """Build a compact DOT graph for one section's internal nodes and edges only."""
+        primary = [nid for nid in self.all_ids if (self.node_loc.get(nid) or {}).get("sectionId") == sec_id]
+        primary_set = set(primary)
+        edges = [e for e in self.dot_edges if e["src"] in primary_set and e["dst"] in primary_set]
+        fast = " splines=polyline; nslimit=2; mclimit=0.2;" if len(primary) > CONFIG["fastLayoutThreshold"] else ""
+        lines = [
+            f'digraph "" {{ bgcolor="transparent"; ranksep=0.5; nodesep=0.32;{fast}',
+            '  node [penwidth=1.8, fontname="Helvetica", fontsize=11]; edge [arrowhead=vee, color="#57606a"];',
+        ]
+        for nid in primary:
+            lines.append(self.node_dot_line(nid, False))
+
+        has_in = {e["dst"] for e in edges}
+        has_out = {e["src"] for e in edges}
+        # Wrap isolated nodes (no internal edges) into a compact grid so flat definition lists stay tidy.
+        isolated = [nid for nid in primary if nid not in has_in and nid not in has_out]
+        if len(isolated) > 12:
+            cols = max(4, min(10, math.ceil(math.sqrt(len(isolated) * 1.4))))
+            for i in range(cols, len(isolated)):
+                lines.append(f'  "{esc_dot(isolated[i - cols])}" -> "{esc_dot(isolated[i])}" [style=invis, weight=0];')
+
+        leaf_level: dict[str, int] = {}
+        for e in edges:
+            dst = e["dst"]
+            if dst in has_out or dst in leaf_level:
+                continue
+            leaf_level[dst] = len(leaf_level) % CONFIG["leafStaggerLevels"]
+
+        for e in edges:
+            attrs: list[str] = []
+            if e["style"] == "dashed":
+                attrs.append("style=dashed")
+            lvl = leaf_level.get(e["dst"])
+            if lvl:
+                attrs.append(f"minlen={lvl + 1}")
+            attr_str = f" [{', '.join(attrs)}]" if attrs else ""
+            lines.append(f'  "{esc_dot(e["src"])}" -> "{esc_dot(e["dst"])}"{attr_str};')
+
+        lines.append("}")
+        return "\n".join(lines)
+
+    def group_links(self, ch: dict | None, include_external: bool = False) -> tuple[dict[tuple[str, str], int], dict[str, set[str]]]:
+        """Aggregate directed dependency counts between sections of `ch` (or between chapters if ch is None)."""
+        units = ch["sections"] if ch else self.clean_chapters
+        in_map = {u["id"] for u in units}
+        links: dict[tuple[str, str], int] = {}
+        ext_used: dict[str, set[str]] = {}
+        for e in self.dot_edges:
+            ls = self.node_loc.get(e["src"])
+            lt = self.node_loc.get(e["dst"])
+            if not ls or not lt:
+                continue
+            ut = lt["sectionId"] if ch else lt["chapterId"]
+            if ut not in in_map:
+                continue
+            us = ls["sectionId"] if ch else ls["chapterId"]
+            if us in in_map:
+                if us != ut:
+                    links[(us, ut)] = links.get((us, ut), 0) + 1
+            elif ch and include_external:
+                k = f"@ch:{ls['chapterId']}"
+                links[(k, ut)] = links.get((k, ut), 0) + 1
+                ext_used.setdefault(ls["chapterId"], set()).add(e["src"])
+        return links, ext_used
+
+    def view_stats(self, ch_id: str, sec_id: str) -> str:
+        """Compute the exact stats summary string for a chapter or full-graph view."""
+        is_full = not self.has_chapters or ch_id == "ALL"
+        primary = {
+            nid for nid in self.all_ids
+            if is_full or (
+                (loc := self.node_loc.get(nid)) is not None
+                and (loc["chapterId"] == ch_id if sec_id == "ALL" else loc["sectionId"] == sec_id)
+            )
+        }
+        external: set[str] = set()
+        edge_count = 0
+        include_ext = self.has_chapters and not is_full
+        for e in self.dot_edges:
+            s_in, t_in = e["src"] in primary, e["dst"] in primary
+            if s_in and t_in:
+                edge_count += 1
+            elif include_ext and not s_in and t_in and e["src"] in self.dot_nodes:
+                external.add(e["src"])
+                edge_count += 1
+        ext_txt = f" (+{len(external)} external)" if external else ""
+        return f"{len(primary)} nodes{ext_txt} \u00b7 {edge_count} edges"
+
+    def flat_views(self) -> list[tuple[str, str, str, str]]:
+        """Return [(view_key, filename, dot_source, stats_text), ...] for non-hierarchical views."""
         views: list[tuple[str, str, str, str]] = []
         if not self.all_ids:
             return views
@@ -665,15 +756,14 @@ class GraphModel:
         dot, stats = self.build_overview_dot(None)
         views.append(("|OVERVIEW|ALL|ALL|true|true|true", "overview.svg", dot, stats))
 
-        dot, stats = self.build_graph_dot("ALL", "ALL")
-        views.append(("|ALL|ALL|ALL|true|true|true", "full.svg", dot, stats))
-
         for ch in self.clean_chapters:
             if len(ch["sections"]) > 1:
                 dot, stats = self.build_overview_dot(ch)
                 views.append((f"|{ch['id']}|OVERVIEW|ALL|true|true|true", f"{ch['id']}_overview.svg", dot, stats))
-            dot, stats = self.build_graph_dot(ch["id"], "ALL")
-            views.append((f"|{ch['id']}|ALL|ALL|true|true|true", f"{ch['id']}_all.svg", dot, stats))
+            # Small or single-section chapters stay direct Graphviz; large multi-section chapters use two-stage layout.
+            if len(ch["sections"]) <= 1 or ch["nodeCount"] <= CONFIG["shapeMaxNodes"]:
+                dot, stats = self.build_graph_dot(ch["id"], "ALL")
+                views.append((f"|{ch['id']}|ALL|ALL|true|true|true", f"{ch['id']}_all.svg", dot, stats))
             for sec in ch["sections"]:
                 dot, stats = self.build_graph_dot(ch["id"], sec["id"])
                 views.append((f"|{ch['id']}|{sec['id']}|ALL|true|true|true", f"{sec['id']}.svg", dot, stats))
@@ -681,7 +771,163 @@ class GraphModel:
         return views
 
 
-# === 3. Rendering SVGs & writing outputs ===
+# === 3. Rendering SVGs, two-stage composition & writing outputs ===
+
+VIEWBOX_RE = re.compile(r'viewBox="([-\d.eE]+)\s+([-\d.eE]+)\s+([-\d.eE]+)\s+([-\d.eE]+)"')
+GRAPH0_RE = re.compile(r'<g\s+id="graph0"[^>]*transform="([^"]*)"[^>]*>(.*)</g>\s*</svg>', re.DOTALL)
+BG_POLY_RE = re.compile(r'<polygon\s+fill="(?:transparent|none|white|#ffffff)"\s+stroke="none"\s+points="[^"]*"\s*/>', re.IGNORECASE)
+G_TAG_RE = re.compile(r"<g\b|</g>")
+NODE_G_RE = re.compile(r'<g\s+[^>]*class="node"[^>]*>')
+TITLE_RE = re.compile(r"<title>(.*?)</title>", re.DOTALL)
+POLY_PTS_RE = re.compile(r'<polygon[^>]*points="([^"]+)"')
+ID_ATTR_RE = re.compile(r'\bid="([^"]+)"')
+
+
+def parse_svg_geometry(svg: str, id_prefix: str) -> tuple[float, float, str]:
+    """Return (width, height, inner_g_xml) where inner_g_xml maps the sub-SVG into [0, w] x [0, h]."""
+    vb = VIEWBOX_RE.search(svg)
+    g0 = GRAPH0_RE.search(svg)
+    if not vb or not g0:
+        raise ValueError("Could not parse viewBox or graph0 from Graphviz SVG")
+    w, h = float(vb.group(3)), float(vb.group(4))
+    tf = g0.group(1)
+    inner = BG_POLY_RE.sub("", g0.group(2), count=1)
+    # Remove any top-level <title> inside graph0 so nested sub-SVGs don't carry anonymous graph titles.
+    inner = re.sub(r"^\s*<title>.*?</title>", "", inner, count=1, flags=re.DOTALL)
+    inner = ID_ATTR_RE.sub(lambda m: f'id="{id_prefix}_{m.group(1)}"', inner)
+    return w, h, f'<g transform="{tf}">{inner}</g>'
+
+
+def find_matching_g_end(svg: str, open_end: int) -> int:
+    depth = 1
+    for m in G_TAG_RE.finditer(svg, open_end):
+        if m.group() == "</g>":
+            depth -= 1
+            if depth == 0:
+                return m.end()
+        else:
+            depth += 1
+    raise ValueError("Unmatched <g> in Graphviz SVG")
+
+
+def polygon_bbox(points_str: str) -> tuple[float, float, float, float]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for pair in points_str.strip().split():
+        x_s, y_s = pair.split(",")
+        xs.append(float(x_s))
+        ys.append(float(y_s))
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def compose_macro_svg(
+    dot_bin: str,
+    units: list[dict],
+    unit_svgs: dict[str, tuple[float, float, str]],
+    links: dict[tuple[str, str], int],
+    ext_chapters: dict[str, set[str]],
+    chapters_by_id: dict[str, dict],
+    group_order: dict[str, int],
+    cluster_style: dict[str, str],
+    timeout: int = 300,
+) -> str:
+    """Lay out `units` using the overview DAG and embed each unit's pre-rendered SVG inside its box."""
+    widths = [unit_svgs[u["id"]][0] for u in units if u["id"] in unit_svgs]
+    med_w = statistics.median(widths) if widths else 1000.0
+    pad = max(24.0, min(160.0, med_w * 0.025))
+    font_size = max(22.0, min(180.0, med_w * 0.032))
+    header_h = font_size * 1.9
+    stroke_w = max(2.0, min(16.0, font_size * 0.11))
+    radius = max(10.0, min(60.0, font_size * 0.45))
+    edge_pw_base = max(1.6, min(14.0, font_size * 0.09))
+    edge_fs = max(16.0, min(120.0, font_size * 0.7))
+    ranksep = max(1.2, min(12.0, (med_w * 0.085) / 72.0))
+    nodesep = max(0.8, min(7.0, (med_w * 0.05) / 72.0))
+    arrowsize = max(1.2, min(4.5, edge_pw_base * 0.4))
+
+    ex = CONFIG["externalStyle"]
+    unit_by_id = {u["id"]: u for u in units}
+    lines = [
+        f'digraph "" {{ bgcolor="transparent"; rankdir=TB; ranksep={ranksep:.2f}; nodesep={nodesep:.2f}; splines=polyline;',
+        f'  edge [arrowhead=vee, color="#57606a", fontname="Helvetica-Bold", fontsize={edge_fs:.1f}, fontcolor="#57606a", arrowsize={arrowsize:.2f}];',
+    ]
+    for u in units:
+        uid = u["id"]
+        if uid not in unit_svgs:
+            continue
+        w, h, _ = unit_svgs[uid]
+        bw_in = (w + 2.0 * pad) / 72.0
+        bh_in = (h + header_h + 2.0 * pad) / 72.0
+        lines.append(f'  "{esc_dot(uid)}" [label="", shape=box, fixedsize=true, width={bw_in:.3f}, height={bh_in:.3f}];')
+
+    if ext_chapters:
+        ext_ids = sorted(ext_chapters.keys(), key=lambda c: group_order.get(c, 10**9))
+        ext_fs = max(18.0, min(100.0, font_size * 0.65))
+        for cid in ext_ids:
+            c = chapters_by_id.get(cid)
+            n = len(ext_chapters[cid])
+            plural = "s" if n > 1 else ""
+            lbl = esc_dot(c["fullTitle"] if c else cid)
+            lines.append(
+                f'  "@ch:{esc_dot(cid)}" [label="From {lbl}\\n({n} result{plural} used)", '
+                f'shape=box, style="rounded,filled,dashed", fontname="Helvetica-Bold", fontsize={ext_fs:.1f}, '
+                f'penwidth={stroke_w:.1f}, margin="0.45,0.28", '
+                f'color="{ex["color"]}", fillcolor="{ex["fillcolor"]}", fontcolor="{ex["fontcolor"]}"];'
+            )
+        lines.append("  { rank=min; " + "; ".join(f'"@ch:{esc_dot(cid)}"' for cid in ext_ids) + "; }")
+
+    for (src, dst), w in links.items():
+        if src not in unit_by_id and not src.startswith("@ch:"):
+            continue
+        if dst not in unit_by_id:
+            continue
+        pw = edge_pw_base * min(3.5, 0.8 + math.log2(w + 1) * 0.45)
+        extra_color = "" if src in unit_by_id else ', color="#adb5bd"'
+        lines.append(f'  "{esc_dot(src)}" -> "{esc_dot(dst)}" [label=" {w}", penwidth={pw:.2f}{extra_color}];')
+    lines.append("}")
+
+    macro_svg = render_svg(dot_bin, "\n".join(lines), timeout=timeout)
+    macro_svg = macro_svg.replace("<svg ", '<svg data-hierarchical="1" ', 1)
+
+    # Replace each macro placeholder box with a cluster frame containing its embedded sub-SVG.
+    out: list[str] = []
+    pos = 0
+    for m in NODE_G_RE.finditer(macro_svg):
+        if m.start() < pos:
+            continue
+        end = find_matching_g_end(macro_svg, m.end())
+        block = macro_svg[m.start():end]
+        tm = TITLE_RE.search(block)
+        uid = tm.group(1).strip() if tm else ""
+        if uid not in unit_svgs:
+            continue
+        pm = POLY_PTS_RE.search(block)
+        if not pm:
+            continue
+        min_x, min_y, max_x, max_y = polygon_bbox(pm.group(1))
+        bw, bh = max_x - min_x, max_y - min_y
+        w, h, inner_g = unit_svgs[uid]
+        inner_x = min_x + (bw - w) / 2.0
+        inner_y = min_y + header_h + (bh - header_h - h) / 2.0
+        title = xml_escape(unit_by_id[uid]["fullTitle"])
+
+        cluster_xml = (
+            f'<g class="cluster" data-group-id="{xml_escape(uid)}">'
+            f'<rect x="{min_x:.2f}" y="{min_y:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
+            f'rx="{radius:.1f}" ry="{radius:.1f}" fill="{cluster_style["fillcolor"]}" '
+            f'stroke="{cluster_style["color"]}" stroke-width="{stroke_w:.2f}"/>'
+            f'<text x="{min_x + pad:.2f}" y="{min_y + font_size * 1.25:.2f}" '
+            f'font-family="Helvetica,sans-serif" font-weight="bold" font-size="{font_size:.1f}" '
+            f'fill="{cluster_style["fontcolor"]}">{title}</text>'
+            f'<g transform="translate({inner_x:.2f},{inner_y:.2f})">{inner_g}</g>'
+            f"</g>"
+        )
+        out.append(macro_svg[pos:m.start()])
+        out.append(cluster_xml)
+        pos = end
+    out.append(macro_svg[pos:])
+    return "".join(out)
+
 
 def render_svg(dot_bin: str, dot_src: str, timeout: int = 300) -> str:
     proc = subprocess.run(
@@ -773,28 +1019,106 @@ def main() -> None:
     svg_bytes = 0
     if dot_bin:
         svg_dir.mkdir(parents=True, exist_ok=True)
-        views = model.canonical_views()
         workers = max(1, min(os.cpu_count() or 4, 8))
 
-        def run_one(item: tuple[str, str, str, str]) -> tuple[str, str, str, str | None, str | None]:
+        def save_view(key: str, fname: str, stats: str, svg: str) -> None:
+            nonlocal rendered, svg_bytes
+            encoded = svg.encode("utf-8")
+            (svg_dir / fname).write_bytes(encoded)
+            svg_bytes += len(encoded)
+            rendered += 1
+            manifest["graphs"][key] = {"file": f"dep_graph_data/svg/{fname}", "stats": stats}
+
+        # 2a. Render flat views (overviews, small chapters, individual sections) in parallel.
+        views = model.flat_views()
+
+        def run_flat(item: tuple[str, str, str, str]) -> tuple[str, str, str, str | None, str | None]:
             key, fname, dot_src, stats = item
             try:
-                svg = render_svg(dot_bin, dot_src, timeout=args.timeout)
-                return key, fname, stats, svg, None
+                return key, fname, stats, render_svg(dot_bin, dot_src, timeout=args.timeout), None
             except Exception as exc:  # noqa: BLE001
                 return key, fname, stats, None, str(exc)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            for key, fname, stats, svg, err in pool.map(run_one, views):
+            for key, fname, stats, svg, err in pool.map(run_flat, views):
                 if svg is None:
                     print(f"warning: failed to render {fname}: {err}", file=sys.stderr)
                     continue
-                out_path = svg_dir / fname
-                encoded = svg.encode("utf-8")
-                out_path.write_bytes(encoded)
-                svg_bytes += len(encoded)
-                rendered += 1
-                manifest["graphs"][key] = {"file": f"dep_graph_data/svg/{fname}", "stats": stats}
+                save_view(key, fname, stats, svg)
+
+        # 2b. Two-stage overview-guided composition for large chapters (>600 nodes) and full graph.
+        if model.has_chapters:
+            all_sections = [sec for ch in model.clean_chapters for sec in ch["sections"]]
+
+            def run_inner_sec(sec: dict) -> tuple[str, tuple[float, float, str] | None, str | None]:
+                sid = sec["id"]
+                try:
+                    svg = render_svg(dot_bin, model.build_internal_section_dot(sid), timeout=args.timeout)
+                    return sid, parse_svg_geometry(svg, sid), None
+                except Exception as exc:  # noqa: BLE001
+                    return sid, None, str(exc)
+
+            sec_inner: dict[str, tuple[float, float, str]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for sid, geom, err in pool.map(run_inner_sec, all_sections):
+                    if geom is None:
+                        print(f"warning: failed internal section {sid}: {err}", file=sys.stderr)
+                    else:
+                        sec_inner[sid] = geom
+
+            ch_by_id = {c["id"]: c for c in model.clean_chapters}
+            sec_style = CONFIG["clusterStyle"]
+            ch_style = {"color": "#7cb697", "fillcolor": "#eaf4ee", "fontcolor": "#1f2328"}
+            ch_inner: dict[str, tuple[float, float, str]] = {}
+
+            for ch in model.clean_chapters:
+                cid = ch["id"]
+                secs = [s for s in ch["sections"] if s["id"] in sec_inner]
+                if not secs:
+                    continue
+                if len(secs) == 1:
+                    ch_inner[cid] = sec_inner[secs[0]["id"]]
+                else:
+                    try:
+                        inner_links, _ = model.group_links(ch, include_external=False)
+                        ch_svg_inner = compose_macro_svg(
+                            dot_bin, secs, sec_inner, inner_links, {}, ch_by_id,
+                            model.group_order, sec_style, timeout=args.timeout,
+                        )
+                        ch_inner[cid] = parse_svg_geometry(ch_svg_inner, cid)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"warning: failed internal chapter {cid}: {exc}", file=sys.stderr)
+
+                if len(ch["sections"]) > 1 and ch["nodeCount"] > CONFIG["shapeMaxNodes"]:
+                    try:
+                        ch_links, ch_ext = model.group_links(ch, include_external=True)
+                        ch_svg = compose_macro_svg(
+                            dot_bin, secs, sec_inner, ch_links, ch_ext, ch_by_id,
+                            model.group_order, sec_style, timeout=args.timeout,
+                        )
+                        save_view(f"|{cid}|ALL|ALL|true|true|true", f"{cid}_all.svg", model.view_stats(cid, "ALL"), ch_svg)
+                        vb = VIEWBOX_RE.search(ch_svg)
+                        if vb:
+                            w, h = float(vb.group(3)), float(vb.group(4))
+                            print(f"  hierarchical {cid}_all.svg: {len(ch_svg)/1e6:.2f} MB, {w:.0f}x{h:.0f} ({w/h:.1f}:1)")
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"warning: failed hierarchical {cid}_all.svg: {exc}", file=sys.stderr)
+
+            # Compose full.svg from the 7 chapter boxes arranged by the chapter overview.
+            if ch_inner:
+                try:
+                    full_links, _ = model.group_links(None, include_external=False)
+                    full_svg = compose_macro_svg(
+                        dot_bin, model.clean_chapters, ch_inner, full_links, {}, ch_by_id,
+                        model.group_order, ch_style, timeout=args.timeout,
+                    )
+                    save_view("|ALL|ALL|ALL|true|true|true", "full.svg", model.view_stats("ALL", "ALL"), full_svg)
+                    vb = VIEWBOX_RE.search(full_svg)
+                    if vb:
+                        w, h = float(vb.group(3)), float(vb.group(4))
+                        print(f"  hierarchical full.svg: {len(full_svg)/1e6:.2f} MB, {w:.0f}x{h:.0f} ({w/h:.1f}:1)")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"warning: failed hierarchical full.svg: {exc}", file=sys.stderr)
 
     final_html = inject_manifest(stripped_html, manifest)
     page_path.write_text(final_html, encoding="utf-8")

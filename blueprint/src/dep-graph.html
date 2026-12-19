@@ -775,10 +775,18 @@
     if (zoomToFirst && first && activeZoom) {
       const { svg, zb } = activeZoom;
       const vb = svg.viewBox.baseVal, r = svg.getBoundingClientRect(), box = first.getBBox();
-      const k = Math.min(Math.max(1 / Math.min(r.width / vb.width, r.height / vb.height), 2), 120);
+      let cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+      const g0 = svg.querySelector("g");
+      if (g0 && g0.getCTM && first.getCTM) {
+        const m = g0.getCTM().inverse().multiply(first.getCTM());
+        cx = m.a * cx + m.c * cy + m.e;
+        cy = m.b * (box.x + box.width / 2) + m.d * (box.y + box.height / 2) + m.f;
+      }
+      const initScale = Math.min(r.width / vb.width, r.height / vb.height);
+      const k = Math.min(Math.max(1 / initScale, 2), Math.max(120, Math.ceil(CONFIG.maxZoomMultiplier / initScale)));
       d3.select(svg).transition().duration(350).call(
         zb.transform,
-        d3.zoomIdentity.translate(vb.width / 2 - (box.x + box.width / 2) * k, vb.height / 2 - (box.y + box.height / 2) * k).scale(k)
+        d3.zoomIdentity.translate(vb.width / 2 - cx * k, vb.height / 2 - cy * k).scale(k)
       );
     }
   }
@@ -805,6 +813,9 @@
         chapterSelect.value = id; populateSections(); renderGraph();
       } else if (isMap && GROUP_ORDER.has(id)) { // section box: open that section
         sectionSelect.value = id; renderGraph();
+      } else if (id.startsWith("@ch:")) { // summary box of external chapter: open that chapter
+        const chId = id.slice(4);
+        if (CLEAN_CHAPTERS.some(c => c.id === chId)) { focusView = null; chapterSelect.value = chId; populateSections(); renderGraph(); }
       } else if (id.startsWith("@sec:")) { // summary box of external prerequisites: open that section
         const ch = CLEAN_CHAPTERS.find(c => c.sections.some(s => s.id === id.slice(5)));
         if (ch) { focusView = null; chapterSelect.value = ch.id; populateSections(); sectionSelect.value = id.slice(5); renderGraph(); }
@@ -831,7 +842,8 @@
     const nodes = d3.select(svg).selectAll("g.node"), nid = el => el.querySelector("title").textContent.trim();
     const ids = new Set(nodes.nodes().map(nid));
     const show = id => {
-      const anc = reach(id, up), desc = reach(id, down);
+      const useGlobal = svg.hasAttribute("data-hierarchical") && !!DOT_NODES[id];
+      const anc = reach(id, useGlobal ? UP : up), desc = reach(id, useGlobal ? DOWN : down);
       svg.classList.add("dep-focus");
       nodes.each(function () {
         const n = nid(this);
