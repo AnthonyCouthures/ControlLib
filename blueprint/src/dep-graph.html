@@ -128,6 +128,12 @@
   #graph svg.dep-focus g.edge.dep-anc polygon { stroke: var(--dep-prereq); fill: var(--dep-prereq); }
   #graph svg.dep-focus g.edge.dep-desc path { stroke: var(--dep-dependent); stroke-width: 2.5px; }
   #graph svg.dep-focus g.edge.dep-desc polygon { stroke: var(--dep-dependent); fill: var(--dep-dependent); }
+  /* Semantic zoom (level of detail) for two-stage hierarchical SVGs */
+  #graph svg .dep-cluster-cover { display: none; cursor: pointer; }
+  #graph svg.dep-lod-chapters g.cluster[data-lod="chapter"] > .dep-cluster-detail { display: none; }
+  #graph svg.dep-lod-chapters g.cluster[data-lod="chapter"] > .dep-cluster-cover { display: inline; }
+  #graph svg.dep-lod-sections g.cluster[data-lod="section"] > .dep-cluster-detail { display: none; }
+  #graph svg.dep-lod-sections g.cluster[data-lod="section"] > .dep-cluster-cover { display: inline; }
 </style>
 </head>
 
@@ -774,13 +780,15 @@
     });
     if (zoomToFirst && first && activeZoom) {
       const { svg, zb } = activeZoom;
+      // Reveal nested groups before measuring so getBBox()/getCTM() are non-zero when zoomed out.
+      svg.classList.remove("dep-lod-chapters", "dep-lod-sections");
       const vb = svg.viewBox.baseVal, r = svg.getBoundingClientRect(), box = first.getBBox();
       let cx = box.x + box.width / 2, cy = box.y + box.height / 2;
       const g0 = svg.querySelector("g");
       if (g0 && g0.getCTM && first.getCTM) {
         const m = g0.getCTM().inverse().multiply(first.getCTM());
-        cx = m.a * cx + m.c * cy + m.e;
-        cy = m.b * (box.x + box.width / 2) + m.d * (box.y + box.height / 2) + m.f;
+        const nx = m.a * cx + m.c * cy + m.e, ny = m.b * cx + m.d * cy + m.f;
+        cx = nx; cy = ny;
       }
       const initScale = Math.min(r.width / vb.width, r.height / vb.height);
       const k = Math.min(Math.max(1 / initScale, 2), Math.max(120, Math.ceil(CONFIG.maxZoomMultiplier / initScale)));
@@ -791,9 +799,21 @@
     }
   }
 
+  function updateLod(svg, k) {
+    if (!svg || !svg.hasAttribute("data-hierarchical")) return;
+    const vb = svg.viewBox && svg.viewBox.baseVal, r = svg.getBoundingClientRect();
+    if (!vb || !vb.width || !vb.height || !r.width || !r.height) return;
+    const pxPerPt = k * Math.min(r.width / vb.width, r.height / vb.height);
+    svg.classList.toggle("dep-lod-chapters", pxPerPt < 0.018);
+    svg.classList.toggle("dep-lod-sections", pxPerPt < 0.11);
+  }
+
   // Wheel, trackpad pinch (a wheel event with ctrlKey) and Ctrl+wheel zoom the graph, never the page.
   function configureZoom(zb) {
-    zb.on("zoom.actions", hideActions); // the action bar would drift away from its node
+    zb.on("zoom.actions", () => {
+      hideActions();
+      if (activeZoom) updateLod(activeZoom.svg, d3.event.transform.k);
+    }); // the action bar would drift away from its node
     zb.filter(() => d3.event.type === "wheel" || !d3.event.button)
       .wheelDelta(() => {
         const e = d3.event, unit = e.deltaMode === 1 ? 0.05 : e.deltaMode ? 1 : 0.002;
@@ -806,6 +826,37 @@
     activeZoom = svg && zb ? { svg, zb, initialTransform } : null;
     loadingEl.style.display = "none";
     updateZoomExtent();
+    if (svg) updateLod(svg, initialTransform ? initialTransform.k : 1);
+    d3.selectAll("#graph g.cluster > .dep-cluster-cover").on("click", function () {
+      if (!activeZoom) return;
+      d3.event.stopPropagation();
+      const cluster = this.parentNode, lod = cluster.getAttribute("data-lod");
+      const bg = cluster.querySelector(":scope > rect.dep-cluster-bg");
+      if (!bg) return;
+      const { svg: s, zb: z } = activeZoom;
+      const vb = s.viewBox.baseVal, r = s.getBoundingClientRect(), g0 = s.querySelector("g");
+      if (!vb || !vb.width || !vb.height || !r.width || !r.height || !g0) return;
+      const bx = parseFloat(bg.getAttribute("x")), by = parseFloat(bg.getAttribute("y"));
+      const bw = parseFloat(bg.getAttribute("width")), bh = parseFloat(bg.getAttribute("height"));
+      let x0 = bx, y0 = by, x1 = bx + bw, y1 = by + bh;
+      if (g0.getCTM && bg.getCTM) {
+        const m = g0.getCTM().inverse().multiply(bg.getCTM());
+        const tx0 = m.a * x0 + m.c * y0 + m.e, ty0 = m.b * x0 + m.d * y0 + m.f;
+        const tx1 = m.a * x1 + m.c * y1 + m.e, ty1 = m.b * x1 + m.d * y1 + m.f;
+        x0 = Math.min(tx0, tx1); x1 = Math.max(tx0, tx1);
+        y0 = Math.min(ty0, ty1); y1 = Math.max(ty0, ty1);
+      }
+      const w = x1 - x0, h = y1 - y0, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      const initScale = Math.min(r.width / vb.width, r.height / vb.height);
+      const fitK = Math.min(vb.width / (w * 1.08), vb.height / (h * 1.08));
+      const minRevealK = (lod === "chapter" ? 0.024 : 0.13) / initScale;
+      const maxK = Math.max(20, Math.ceil(CONFIG.maxZoomMultiplier / initScale));
+      const k = Math.min(Math.max(fitK, minRevealK), maxK);
+      d3.select(s).transition().duration(400).call(
+        z.transform,
+        d3.zoomIdentity.translate(vb.width / 2 - cx * k, vb.height / 2 - cy * k).scale(k)
+      );
+    });
     d3.selectAll("#graph .node").attr("pointer-events", "fill").style("cursor", "pointer").on("click", function () {
       const id = d3.select(this).select("title").text().trim();
       const isMap = hasChapters && !focusView && (chapterSelect.value === "OVERVIEW" || sectionSelect.value === "OVERVIEW");

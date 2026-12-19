@@ -820,6 +820,32 @@ def polygon_bbox(points_str: str) -> tuple[float, float, float, float]:
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def wrap_cover_lines(text: str, bw: float, bh: float) -> list[str]:
+    """Wrap a cluster title into 1-2 lines adapted to the box aspect ratio."""
+    ratio = bw / max(bh, 1.0)
+    target = max(14, min(38, int(ratio * 9)))
+    if len(text) <= target:
+        return [text]
+    words = text.split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= target:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) == 2:
+                break
+    if cur:
+        lines.append(cur)
+    if len(lines) > 2:
+        lines = [lines[0], " ".join(lines[1:])]
+    return lines
+
+
 def compose_macro_svg(
     dot_bin: str,
     units: list[dict],
@@ -829,21 +855,22 @@ def compose_macro_svg(
     chapters_by_id: dict[str, dict],
     group_order: dict[str, int],
     cluster_style: dict[str, str],
+    lod_level: str = "section",
     timeout: int = 300,
 ) -> str:
     """Lay out `units` using the overview DAG and embed each unit's pre-rendered SVG inside its box."""
     widths = [unit_svgs[u["id"]][0] for u in units if u["id"] in unit_svgs]
     med_w = statistics.median(widths) if widths else 1000.0
-    pad = max(24.0, min(160.0, med_w * 0.025))
-    font_size = max(22.0, min(180.0, med_w * 0.032))
-    header_h = font_size * 1.9
-    stroke_w = max(2.0, min(16.0, font_size * 0.11))
-    radius = max(10.0, min(60.0, font_size * 0.45))
-    edge_pw_base = max(1.6, min(14.0, font_size * 0.09))
-    edge_fs = max(16.0, min(120.0, font_size * 0.7))
-    ranksep = max(1.2, min(12.0, (med_w * 0.085) / 72.0))
-    nodesep = max(0.8, min(7.0, (med_w * 0.05) / 72.0))
-    arrowsize = max(1.2, min(4.5, edge_pw_base * 0.4))
+    pad = max(28.0, med_w * 0.025)
+    font_size = max(28.0, med_w * 0.036)
+    header_h = font_size * 1.85
+    stroke_w = max(3.0, font_size * 0.14)
+    radius = max(14.0, font_size * 0.45)
+    edge_pw_base = max(2.0, font_size * 0.11)
+    edge_fs = max(22.0, font_size * 0.78)
+    ranksep = max(1.5, (med_w * 0.085) / 72.0)
+    nodesep = max(1.0, (med_w * 0.05) / 72.0)
+    arrowsize = max(1.4, min(6.0, edge_pw_base * 0.25))
 
     ex = CONFIG["externalStyle"]
     unit_by_id = {u["id"]: u for u in units}
@@ -862,7 +889,7 @@ def compose_macro_svg(
 
     if ext_chapters:
         ext_ids = sorted(ext_chapters.keys(), key=lambda c: group_order.get(c, 10**9))
-        ext_fs = max(18.0, min(100.0, font_size * 0.65))
+        ext_fs = max(24.0, font_size * 0.75)
         for cid in ext_ids:
             c = chapters_by_id.get(cid)
             n = len(ext_chapters[cid])
@@ -871,7 +898,7 @@ def compose_macro_svg(
             lines.append(
                 f'  "@ch:{esc_dot(cid)}" [label="From {lbl}\\n({n} result{plural} used)", '
                 f'shape=box, style="rounded,filled,dashed", fontname="Helvetica-Bold", fontsize={ext_fs:.1f}, '
-                f'penwidth={stroke_w:.1f}, margin="0.45,0.28", '
+                f'penwidth={stroke_w:.1f}, margin="0.5,0.3", '
                 f'color="{ex["color"]}", fillcolor="{ex["fillcolor"]}", fontcolor="{ex["fontcolor"]}"];'
             )
         lines.append("  { rank=min; " + "; ".join(f'"@ch:{esc_dot(cid)}"' for cid in ext_ids) + "; }")
@@ -889,7 +916,8 @@ def compose_macro_svg(
     macro_svg = render_svg(dot_bin, "\n".join(lines), timeout=timeout)
     macro_svg = macro_svg.replace("<svg ", '<svg data-hierarchical="1" ', 1)
 
-    # Replace each macro placeholder box with a cluster frame containing its embedded sub-SVG.
+    # Replace each macro placeholder box with a cluster frame containing its embedded sub-SVG
+    # plus a big centered cover title shown when zoomed out (semantic zoom / LOD).
     out: list[str] = []
     pos = 0
     for m in NODE_G_RE.finditer(macro_svg):
@@ -909,17 +937,55 @@ def compose_macro_svg(
         w, h, inner_g = unit_svgs[uid]
         inner_x = min_x + (bw - w) / 2.0
         inner_y = min_y + header_h + (bh - header_h - h) / 2.0
-        title = xml_escape(unit_by_id[uid]["fullTitle"])
+        unit = unit_by_id[uid]
+        raw_title = unit["fullTitle"]
+        title = xml_escape(raw_title)
+
+        # Centered cover title fitted to the box dimensions for readability from afar.
+        c_lines = wrap_cover_lines(raw_title, bw, bh)
+        max_chars = max(len(l) for l in c_lines)
+        cover_fs = max(
+            font_size,
+            min(bh * 0.52 / (len(c_lines) + 0.85), (bw * 0.88) / (max(max_chars, 6) * 0.58)),
+        )
+        sub_fs = cover_fs * 0.52
+        sub_text = (
+            f"{len(unit['sections'])} sections \u00b7 {unit['nodeCount']} nodes"
+            if lod_level == "chapter" and "sections" in unit
+            else f"{unit['nodeCount']} nodes"
+        )
+        line_h = cover_fs * 1.18
+        block_h = len(c_lines) * line_h + sub_fs * 1.35
+        cx = min_x + bw / 2.0
+        y0 = min_y + (bh - block_h) / 2.0 + cover_fs * 0.85
+        cover_texts = [
+            f'<text x="{cx:.2f}" y="{y0 + i * line_h:.2f}" text-anchor="middle" '
+            f'font-family="Helvetica,sans-serif" font-weight="bold" font-size="{cover_fs:.1f}" '
+            f'fill="{cluster_style["fontcolor"]}">{xml_escape(ln)}</text>'
+            for i, ln in enumerate(c_lines)
+        ]
+        sub_y = y0 + len(c_lines) * line_h + sub_fs * 0.25
+        cover_texts.append(
+            f'<text x="{cx:.2f}" y="{sub_y:.2f}" text-anchor="middle" '
+            f'font-family="Helvetica,sans-serif" font-size="{sub_fs:.1f}" '
+            f'fill="#57606a">{xml_escape(sub_text)} (click or zoom in)</text>'
+        )
 
         cluster_xml = (
-            f'<g class="cluster" data-group-id="{xml_escape(uid)}">'
-            f'<rect x="{min_x:.2f}" y="{min_y:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
+            f'<g class="cluster" data-group-id="{xml_escape(uid)}" data-lod="{lod_level}">'
+            f'<rect class="dep-cluster-bg" x="{min_x:.2f}" y="{min_y:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
             f'rx="{radius:.1f}" ry="{radius:.1f}" fill="{cluster_style["fillcolor"]}" '
             f'stroke="{cluster_style["color"]}" stroke-width="{stroke_w:.2f}"/>'
+            f'<g class="dep-cluster-detail">'
             f'<text x="{min_x + pad:.2f}" y="{min_y + font_size * 1.25:.2f}" '
             f'font-family="Helvetica,sans-serif" font-weight="bold" font-size="{font_size:.1f}" '
             f'fill="{cluster_style["fontcolor"]}">{title}</text>'
             f'<g transform="translate({inner_x:.2f},{inner_y:.2f})">{inner_g}</g>'
+            f"</g>"
+            f'<g class="dep-cluster-cover">'
+            f'<rect x="{min_x:.2f}" y="{min_y:.2f}" width="{bw:.2f}" height="{bh:.2f}" fill="transparent"/>'
+            f'{"".join(cover_texts)}'
+            f"</g>"
             f"</g>"
         )
         out.append(macro_svg[pos:m.start()])
@@ -1083,7 +1149,7 @@ def main() -> None:
                         inner_links, _ = model.group_links(ch, include_external=False)
                         ch_svg_inner = compose_macro_svg(
                             dot_bin, secs, sec_inner, inner_links, {}, ch_by_id,
-                            model.group_order, sec_style, timeout=args.timeout,
+                            model.group_order, sec_style, lod_level="section", timeout=args.timeout,
                         )
                         ch_inner[cid] = parse_svg_geometry(ch_svg_inner, cid)
                     except Exception as exc:  # noqa: BLE001
@@ -1094,7 +1160,7 @@ def main() -> None:
                         ch_links, ch_ext = model.group_links(ch, include_external=True)
                         ch_svg = compose_macro_svg(
                             dot_bin, secs, sec_inner, ch_links, ch_ext, ch_by_id,
-                            model.group_order, sec_style, timeout=args.timeout,
+                            model.group_order, sec_style, lod_level="section", timeout=args.timeout,
                         )
                         save_view(f"|{cid}|ALL|ALL|true|true|true", f"{cid}_all.svg", model.view_stats(cid, "ALL"), ch_svg)
                         vb = VIEWBOX_RE.search(ch_svg)
@@ -1110,7 +1176,7 @@ def main() -> None:
                     full_links, _ = model.group_links(None, include_external=False)
                     full_svg = compose_macro_svg(
                         dot_bin, model.clean_chapters, ch_inner, full_links, {}, ch_by_id,
-                        model.group_order, ch_style, timeout=args.timeout,
+                        model.group_order, ch_style, lod_level="chapter", timeout=args.timeout,
                     )
                     save_view("|ALL|ALL|ALL|true|true|true", "full.svg", model.view_stats("ALL", "ALL"), full_svg)
                     vb = VIEWBOX_RE.search(full_svg)
