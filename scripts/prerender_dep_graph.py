@@ -821,9 +821,9 @@ def polygon_bbox(points_str: str) -> tuple[float, float, float, float]:
 
 
 def wrap_cover_lines(text: str, bw: float, bh: float) -> list[str]:
-    """Wrap a cluster title into 1-2 lines adapted to the box aspect ratio."""
+    """Wrap a cluster title into 1-3 lines adapted to the box aspect ratio."""
     ratio = bw / max(bh, 1.0)
-    target = max(14, min(38, int(ratio * 9)))
+    target = max(12, min(28, int(ratio * 10)))
     if len(text) <= target:
         return [text]
     words = text.split()
@@ -837,13 +837,19 @@ def wrap_cover_lines(text: str, bw: float, bh: float) -> list[str]:
         else:
             lines.append(cur)
             cur = w
-            if len(lines) == 2:
-                break
     if cur:
         lines.append(cur)
-    if len(lines) > 2:
-        lines = [lines[0], " ".join(lines[1:])]
+    if len(lines) > 3:
+        lines = lines[:2] + [" ".join(lines[2:])]
     return lines
+
+
+ATTR_SCALE_RE = re.compile(r'(data-(?:box-w|box-h|node-scale))="([-\d.eE]+)"')
+
+
+def rescale_nested_lod_attrs(xml: str, factor: float) -> str:
+    """Scale nested cluster data-box-w / data-box-h / data-node-scale when embedding a sub-SVG."""
+    return ATTR_SCALE_RE.sub(lambda m: f'{m.group(1)}="{float(m.group(2)) * factor:.6g}"', xml)
 
 
 def compose_macro_svg(
@@ -858,38 +864,49 @@ def compose_macro_svg(
     lod_level: str = "section",
     timeout: int = 300,
 ) -> str:
-    """Lay out `units` using the overview DAG and embed each unit's pre-rendered SVG inside its box."""
-    widths = [unit_svgs[u["id"]][0] for u in units if u["id"] in unit_svgs]
-    med_w = statistics.median(widths) if widths else 1000.0
-    pad = max(28.0, med_w * 0.025)
-    font_size = max(28.0, med_w * 0.036)
+    """Lay out `units` as balanced boxes using the overview DAG and embed scaled sub-SVGs inside."""
+    present = [u for u in units if u["id"] in unit_svgs]
+    weights = [math.sqrt(max(1, u.get("nodeCount", 1))) for u in present]
+    w_min = min(weights) if weights else 1.0
+    w_max = max(weights) if weights else 1.0
+
+    # Normalize box sizes into a harmonious ~2.5x range so small groups stay readable and
+    # inter-group dependency arrows stay prominent instead of drowning next to huge chapters.
+    base_w = 1350.0
+    pad = 42.0
+    font_size = 44.0
     header_h = font_size * 1.85
-    stroke_w = max(3.0, font_size * 0.14)
-    radius = max(14.0, font_size * 0.45)
-    edge_pw_base = max(2.0, font_size * 0.11)
-    edge_fs = max(22.0, font_size * 0.78)
-    ranksep = max(1.5, (med_w * 0.085) / 72.0)
-    nodesep = max(1.0, (med_w * 0.05) / 72.0)
-    arrowsize = max(1.4, min(6.0, edge_pw_base * 0.25))
+    stroke_w = 5.0
+    radius = 22.0
+    edge_pw_base = 4.2
+    edge_fs = 34.0
+    ranksep = 2.4
+    nodesep = 1.4
+    arrowsize = 2.0
+
+    box_dims: dict[str, tuple[float, float]] = {}
+    for u, wt in zip(present, weights):
+        uid = u["id"]
+        sub_w, sub_h, _ = unit_svgs[uid]
+        t = (wt - w_min) / (w_max - w_min) if w_max > w_min else 0.5
+        bw = base_w * (0.68 + 1.05 * t)
+        sub_aspect = max(1.35, min(2.8, sub_w / max(sub_h, 1.0)))
+        bh = max(480.0, bw / sub_aspect)
+        box_dims[uid] = (bw, bh)
 
     ex = CONFIG["externalStyle"]
     unit_by_id = {u["id"]: u for u in units}
     lines = [
         f'digraph "" {{ bgcolor="transparent"; rankdir=TB; ranksep={ranksep:.2f}; nodesep={nodesep:.2f}; splines=polyline;',
-        f'  edge [arrowhead=vee, color="#57606a", fontname="Helvetica-Bold", fontsize={edge_fs:.1f}, fontcolor="#57606a", arrowsize={arrowsize:.2f}];',
+        f'  edge [arrowhead=vee, color="#4b5563", fontname="Helvetica-Bold", fontsize={edge_fs:.1f}, fontcolor="#374151", arrowsize={arrowsize:.2f}];',
     ]
-    for u in units:
+    for u in present:
         uid = u["id"]
-        if uid not in unit_svgs:
-            continue
-        w, h, _ = unit_svgs[uid]
-        bw_in = (w + 2.0 * pad) / 72.0
-        bh_in = (h + header_h + 2.0 * pad) / 72.0
-        lines.append(f'  "{esc_dot(uid)}" [label="", shape=box, fixedsize=true, width={bw_in:.3f}, height={bh_in:.3f}];')
+        bw, bh = box_dims[uid]
+        lines.append(f'  "{esc_dot(uid)}" [label="", shape=box, fixedsize=true, width={bw / 72.0:.3f}, height={bh / 72.0:.3f}];')
 
     if ext_chapters:
         ext_ids = sorted(ext_chapters.keys(), key=lambda c: group_order.get(c, 10**9))
-        ext_fs = max(24.0, font_size * 0.75)
         for cid in ext_ids:
             c = chapters_by_id.get(cid)
             n = len(ext_chapters[cid])
@@ -897,8 +914,8 @@ def compose_macro_svg(
             lbl = esc_dot(c["fullTitle"] if c else cid)
             lines.append(
                 f'  "@ch:{esc_dot(cid)}" [label="From {lbl}\\n({n} result{plural} used)", '
-                f'shape=box, style="rounded,filled,dashed", fontname="Helvetica-Bold", fontsize={ext_fs:.1f}, '
-                f'penwidth={stroke_w:.1f}, margin="0.5,0.3", '
+                f'shape=box, style="rounded,filled,dashed", fontname="Helvetica-Bold", fontsize=34, '
+                f'penwidth={stroke_w:.1f}, margin="0.55,0.35", '
                 f'color="{ex["color"]}", fillcolor="{ex["fillcolor"]}", fontcolor="{ex["fontcolor"]}"];'
             )
         lines.append("  { rank=min; " + "; ".join(f'"@ch:{esc_dot(cid)}"' for cid in ext_ids) + "; }")
@@ -908,18 +925,18 @@ def compose_macro_svg(
             continue
         if dst not in unit_by_id:
             continue
-        pw = edge_pw_base * min(3.5, 0.8 + math.log2(w + 1) * 0.45)
-        extra_color = "" if src in unit_by_id else ', color="#adb5bd"'
+        pw = edge_pw_base * min(3.2, 0.85 + math.log2(w + 1) * 0.45)
+        extra_color = "" if src in unit_by_id else ', color="#9ca3af"'
         lines.append(f'  "{esc_dot(src)}" -> "{esc_dot(dst)}" [label=" {w}", penwidth={pw:.2f}{extra_color}];')
     lines.append("}")
 
     macro_svg = render_svg(dot_bin, "\n".join(lines), timeout=timeout)
-    macro_svg = macro_svg.replace("<svg ", '<svg data-hierarchical="1" ', 1)
 
-    # Replace each macro placeholder box with a cluster frame containing its embedded sub-SVG
-    # plus a big centered cover title shown when zoomed out (semantic zoom / LOD).
+    # Replace each macro placeholder box with a cluster frame containing its scaled sub-SVG
+    # plus a strictly box-fitted centered cover title shown when zoomed out.
     out: list[str] = []
     pos = 0
+    min_node_scale = 1.0
     for m in NODE_G_RE.finditer(macro_svg):
         if m.start() < pos:
             continue
@@ -935,27 +952,42 @@ def compose_macro_svg(
         min_x, min_y, max_x, max_y = polygon_bbox(pm.group(1))
         bw, bh = max_x - min_x, max_y - min_y
         w, h, inner_g = unit_svgs[uid]
-        inner_x = min_x + (bw - w) / 2.0
-        inner_y = min_y + header_h + (bh - header_h - h) / 2.0
+        avail_w = max(bw - 2.0 * pad, 1.0)
+        avail_h = max(bh - header_h - 2.0 * pad, 1.0)
+        fit_s = min(avail_w / max(w, 1.0), avail_h / max(h, 1.0))
+        scaled_w, scaled_h = w * fit_s, h * fit_s
+        inner_x = min_x + (bw - scaled_w) / 2.0
+        inner_y = min_y + header_h + (bh - header_h - scaled_h) / 2.0
+
+        nested_g = rescale_nested_lod_attrs(inner_g, fit_s)
+        min_node_scale = min(min_node_scale, fit_s)
+        for sm in re.finditer(r'data-node-scale="([-\d.eE]+)"', nested_g):
+            min_node_scale = min(min_node_scale, float(sm.group(1)))
+
         unit = unit_by_id[uid]
         raw_title = unit["fullTitle"]
         title = xml_escape(raw_title)
+        hdr_fs = min(font_size, (bw - 2.0 * pad) / (max(len(raw_title), 6) * 0.62))
 
-        # Centered cover title fitted to the box dimensions for readability from afar.
+        # Centered cover title & subtitle strictly clamped inside bw x bh (zero overflow).
         c_lines = wrap_cover_lines(raw_title, bw, bh)
-        max_chars = max(len(l) for l in c_lines)
-        cover_fs = max(
-            font_size,
-            min(bh * 0.52 / (len(c_lines) + 0.85), (bw * 0.88) / (max(max_chars, 6) * 0.58)),
-        )
-        sub_fs = cover_fs * 0.52
+        max_chars = max(len(ln) for ln in c_lines)
         sub_text = (
             f"{len(unit['sections'])} sections \u00b7 {unit['nodeCount']} nodes"
             if lod_level == "chapter" and "sections" in unit
             else f"{unit['nodeCount']} nodes"
         )
+        cover_fs = min(
+            bh * 0.48 / (len(c_lines) + 0.85),
+            (bw * 0.84) / (max(max_chars, 5) * 0.64),
+        )
+        sub_fs = min(
+            cover_fs * 0.50,
+            (bw * 0.84) / (max(len(sub_text), 5) * 0.58),
+            bh * 0.16,
+        )
         line_h = cover_fs * 1.18
-        block_h = len(c_lines) * line_h + sub_fs * 1.35
+        block_h = len(c_lines) * line_h + sub_fs * 1.45
         cx = min_x + bw / 2.0
         y0 = min_y + (bh - block_h) / 2.0 + cover_fs * 0.85
         cover_texts = [
@@ -964,23 +996,24 @@ def compose_macro_svg(
             f'fill="{cluster_style["fontcolor"]}">{xml_escape(ln)}</text>'
             for i, ln in enumerate(c_lines)
         ]
-        sub_y = y0 + len(c_lines) * line_h + sub_fs * 0.25
+        sub_y = y0 + len(c_lines) * line_h + sub_fs * 0.30
         cover_texts.append(
             f'<text x="{cx:.2f}" y="{sub_y:.2f}" text-anchor="middle" '
             f'font-family="Helvetica,sans-serif" font-size="{sub_fs:.1f}" '
-            f'fill="#57606a">{xml_escape(sub_text)} (click or zoom in)</text>'
+            f'fill="#57606a">{xml_escape(sub_text)}</text>'
         )
 
         cluster_xml = (
-            f'<g class="cluster" data-group-id="{xml_escape(uid)}" data-lod="{lod_level}">'
+            f'<g class="cluster" data-group-id="{xml_escape(uid)}" data-lod="{lod_level}" '
+            f'data-box-w="{bw:.2f}" data-box-h="{bh:.2f}" data-node-scale="{fit_s:.6g}">'
             f'<rect class="dep-cluster-bg" x="{min_x:.2f}" y="{min_y:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
             f'rx="{radius:.1f}" ry="{radius:.1f}" fill="{cluster_style["fillcolor"]}" '
             f'stroke="{cluster_style["color"]}" stroke-width="{stroke_w:.2f}"/>'
             f'<g class="dep-cluster-detail">'
-            f'<text x="{min_x + pad:.2f}" y="{min_y + font_size * 1.25:.2f}" '
-            f'font-family="Helvetica,sans-serif" font-weight="bold" font-size="{font_size:.1f}" '
+            f'<text x="{min_x + pad:.2f}" y="{min_y + pad * 0.45 + hdr_fs:.2f}" '
+            f'font-family="Helvetica,sans-serif" font-weight="bold" font-size="{hdr_fs:.1f}" '
             f'fill="{cluster_style["fontcolor"]}">{title}</text>'
-            f'<g transform="translate({inner_x:.2f},{inner_y:.2f})">{inner_g}</g>'
+            f'<g transform="translate({inner_x:.2f},{inner_y:.2f}) scale({fit_s:.6g})">{nested_g}</g>'
             f"</g>"
             f'<g class="dep-cluster-cover">'
             f'<rect x="{min_x:.2f}" y="{min_y:.2f}" width="{bw:.2f}" height="{bh:.2f}" fill="transparent"/>'
@@ -992,7 +1025,8 @@ def compose_macro_svg(
         out.append(cluster_xml)
         pos = end
     out.append(macro_svg[pos:])
-    return "".join(out)
+    result = "".join(out)
+    return result.replace("<svg ", f'<svg data-hierarchical="1" data-min-scale="{min_node_scale:.6g}" ', 1)
 
 
 def render_svg(dot_bin: str, dot_src: str, timeout: int = 300) -> str:

@@ -128,12 +128,11 @@
   #graph svg.dep-focus g.edge.dep-anc polygon { stroke: var(--dep-prereq); fill: var(--dep-prereq); }
   #graph svg.dep-focus g.edge.dep-desc path { stroke: var(--dep-dependent); stroke-width: 2.5px; }
   #graph svg.dep-focus g.edge.dep-desc polygon { stroke: var(--dep-dependent); fill: var(--dep-dependent); }
-  /* Semantic zoom (level of detail) for two-stage hierarchical SVGs */
-  #graph svg .dep-cluster-cover { display: none; cursor: pointer; }
-  #graph svg.dep-lod-chapters g.cluster[data-lod="chapter"] > .dep-cluster-detail { display: none; }
-  #graph svg.dep-lod-chapters g.cluster[data-lod="chapter"] > .dep-cluster-cover { display: inline; }
-  #graph svg.dep-lod-sections g.cluster[data-lod="section"] > .dep-cluster-detail { display: none; }
-  #graph svg.dep-lod-sections g.cluster[data-lod="section"] > .dep-cluster-cover { display: inline; }
+  /* Semantic zoom (per-cluster level of detail) for two-stage hierarchical SVGs */
+  #graph svg[data-hierarchical] g.cluster[data-lod] > .dep-cluster-detail { display: none; }
+  #graph svg[data-hierarchical] g.cluster[data-lod] > .dep-cluster-cover { display: inline; cursor: pointer; }
+  #graph svg[data-hierarchical] g.cluster[data-lod].dep-open > .dep-cluster-detail { display: inline; }
+  #graph svg[data-hierarchical] g.cluster[data-lod].dep-open > .dep-cluster-cover { display: none; }
 </style>
 </head>
 
@@ -686,7 +685,8 @@
     const vb = svg.viewBox && svg.viewBox.baseVal, r = svg.getBoundingClientRect();
     if (!vb || !vb.width || !vb.height || !r.width || !r.height) return;
     const initScale = Math.min(r.width / vb.width, r.height / vb.height);
-    zb.scaleExtent([CONFIG.minZoom, Math.max(20, Math.ceil(CONFIG.maxZoomMultiplier / initScale))]);
+    const minScale = parseFloat(svg.getAttribute("data-min-scale")) || 1;
+    zb.scaleExtent([CONFIG.minZoom, Math.max(20, Math.ceil(CONFIG.maxZoomMultiplier / (initScale * minScale)))]);
   }
 
   function hideModals() {
@@ -780,18 +780,23 @@
     });
     if (zoomToFirst && first && activeZoom) {
       const { svg, zb } = activeZoom;
-      // Reveal nested groups before measuring so getBBox()/getCTM() are non-zero when zoomed out.
-      svg.classList.remove("dep-lod-chapters", "dep-lod-sections");
+      // Reveal ancestor clusters before measuring so getBBox()/getCTM() are non-zero when zoomed out.
+      for (let p = first.parentNode; p && p !== svg; p = p.parentNode) {
+        if (p.classList && p.classList.contains("cluster")) p.classList.add("dep-open");
+      }
       const vb = svg.viewBox.baseVal, r = svg.getBoundingClientRect(), box = first.getBBox();
-      let cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+      let cx = box.x + box.width / 2, cy = box.y + box.height / 2, nodeScale = 1;
       const g0 = svg.querySelector("g");
       if (g0 && g0.getCTM && first.getCTM) {
         const m = g0.getCTM().inverse().multiply(first.getCTM());
         const nx = m.a * cx + m.c * cy + m.e, ny = m.b * cx + m.d * cy + m.f;
         cx = nx; cy = ny;
+        nodeScale = Math.hypot(m.a, m.b) || 1;
       }
       const initScale = Math.min(r.width / vb.width, r.height / vb.height);
-      const k = Math.min(Math.max(1 / initScale, 2), Math.max(120, Math.ceil(CONFIG.maxZoomMultiplier / initScale)));
+      const minScale = parseFloat(svg.getAttribute("data-min-scale")) || 1;
+      const maxK = Math.max(120, Math.ceil(CONFIG.maxZoomMultiplier / (initScale * minScale)));
+      const k = Math.min(Math.max(1 / (initScale * nodeScale), 2), maxK);
       d3.select(svg).transition().duration(350).call(
         zb.transform,
         d3.zoomIdentity.translate(vb.width / 2 - cx * k, vb.height / 2 - cy * k).scale(k)
@@ -803,9 +808,17 @@
     if (!svg || !svg.hasAttribute("data-hierarchical")) return;
     const vb = svg.viewBox && svg.viewBox.baseVal, r = svg.getBoundingClientRect();
     if (!vb || !vb.width || !vb.height || !r.width || !r.height) return;
-    const pxPerPt = k * Math.min(r.width / vb.width, r.height / vb.height);
-    svg.classList.toggle("dep-lod-chapters", pxPerPt < 0.018);
-    svg.classList.toggle("dep-lod-sections", pxPerPt < 0.11);
+    const pxPerUnit = k * Math.min(r.width / vb.width, r.height / vb.height);
+    const chW = Math.min(r.width * 0.42, 460), chH = Math.min(r.height * 0.34, 230);
+    const secW = Math.min(r.width * 0.45, 500), secH = Math.min(r.height * 0.34, 210);
+    svg.querySelectorAll("g.cluster[data-lod]").forEach(el => {
+      const lod = el.getAttribute("data-lod");
+      const sw = (parseFloat(el.getAttribute("data-box-w")) || 0) * pxPerUnit;
+      const sh = (parseFloat(el.getAttribute("data-box-h")) || 0) * pxPerUnit;
+      const ns = (parseFloat(el.getAttribute("data-node-scale")) || 1) * pxPerUnit;
+      const open = lod === "chapter" ? (sw >= chW && sh >= chH) : ((sw >= secW && sh >= secH) || ns >= 0.14);
+      el.classList.toggle("dep-open", open);
+    });
   }
 
   // Wheel, trackpad pinch (a wheel event with ctrlKey) and Ctrl+wheel zoom the graph, never the page.
@@ -848,10 +861,10 @@
       }
       const w = x1 - x0, h = y1 - y0, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
       const initScale = Math.min(r.width / vb.width, r.height / vb.height);
-      const fitK = Math.min(vb.width / (w * 1.08), vb.height / (h * 1.08));
-      const minRevealK = (lod === "chapter" ? 0.024 : 0.13) / initScale;
-      const maxK = Math.max(20, Math.ceil(CONFIG.maxZoomMultiplier / initScale));
-      const k = Math.min(Math.max(fitK, minRevealK), maxK);
+      const minScale = parseFloat(s.getAttribute("data-min-scale")) || 1;
+      const fitK = Math.min(vb.width / (w * 1.12), vb.height / (h * 1.12));
+      const maxK = Math.max(20, Math.ceil(CONFIG.maxZoomMultiplier / (initScale * minScale)));
+      const k = Math.min(fitK, maxK);
       d3.select(s).transition().duration(400).call(
         z.transform,
         d3.zoomIdentity.translate(vb.width / 2 - cx * k, vb.height / 2 - cy * k).scale(k)
